@@ -15,6 +15,7 @@ from starlette.concurrency import run_in_threadpool
 
 from package_ocr import recognize_package_text
 from general_text_ocr import recognize_text
+from label_counter import recognize_shipping_labels
 from package_ocr_models import warmup_package_model
 from package_text_parser import parse_batch_candidates, parse_required_fields
 
@@ -84,6 +85,7 @@ async def text_ocr(
     date_order: str = Form("auto"),
     x_ocr_token: str = Header("", alias="X-OCR-Token"),
     text_mode: Annotated[str, Form()] = "paragraph",
+    count_labels: Annotated[bool, Form()] = False,
 ):
     try:
         _verify_token(x_ocr_token)
@@ -98,6 +100,8 @@ async def text_ocr(
             raise HTTPException(status_code=413, detail="Image exceeds the configured size limit")
         async with _ocr_semaphore:
             result = await run_in_threadpool(recognize_text, raw, date_order, text_mode=text_mode)
+            if count_labels:
+                result["label_count"] = await run_in_threadpool(recognize_shipping_labels, raw)
         result["request_id"] = str(uuid.uuid4())
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
     except HTTPException:

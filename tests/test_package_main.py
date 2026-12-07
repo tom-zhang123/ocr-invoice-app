@@ -97,6 +97,22 @@ class PackageMainTest(unittest.TestCase):
         self.assertEqual("no-store", response.headers["cache-control"])
         self.assertTrue(upload.file.closed)
 
+    def test_general_text_optionally_returns_numbered_label_boxes(self):
+        labels = {
+            "count": 1, "image": {"width": 1280, "height": 1707},
+            "boxes": [{"number": 1, "x": 13, "y": 438, "width": 234, "height": 143}],
+        }
+        with patch.object(self.module, "recognize_text", side_effect=lambda *a, **kw: {"raw_text": "文字"}), patch.object(
+            self.module, "recognize_shipping_labels", return_value=labels
+        ) as counter:
+            for enabled in (False, True):
+                response = asyncio.run(self.module.text_ocr(
+                    file=self.upload("pallet.jpg", JPEG_BYTES, "image/jpeg"),
+                    date_order="auto", x_ocr_token="test-token", count_labels=enabled,
+                ))
+                self.assertEqual(labels if enabled else None, json.loads(response.body).get("label_count"))
+            counter.assert_called_once_with(JPEG_BYTES)
+
     def test_general_text_rejects_auth_size_and_invalid_order_before_inference(self):
         for token, order, content, status in [
             ("bad-token", "auto", JPEG_BYTES, 401),
