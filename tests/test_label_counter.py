@@ -19,6 +19,36 @@ def count_labels(image):
 
 
 class ShippingLabelTest(unittest.TestCase):
+    def test_recovers_labels_under_warm_lighting(self):
+        image = np.full((650, 850, 3), (62, 88, 118), dtype=np.uint8)
+        for x in (150, 330, 510):
+            draw_label(image, x, 370)
+        lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+        lab[:, :, 2] = cv2.add(lab[:, :, 2], 23)
+        tinted = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+
+        result = count_labels(tinted)
+
+        self.assertEqual(3, result["count"])
+        for box, x in zip(result["boxes"], (200, 380, 560)):
+            self.assertLessEqual(box["x"], x)
+            self.assertGreater(box["x"] + box["width"], x)
+
+    def test_splits_stacked_labels_joined_by_glare(self):
+        image = np.full((850, 1100, 3), (62, 88, 118), dtype=np.uint8)
+        for x, y in ((150, 450), (320, 530), (480, 410), (700, 390), (700, 481)):
+            image[y:y + 84, x:x + 135] = (230, 230, 230)
+            for offset in range(12, 115, 4):
+                cv2.rectangle(image, (x + offset, y + 14), (x + offset + 1, y + 44), (30, 30, 30), -1)
+        image[455:490, 704:716] = (232, 232, 232)
+
+        result = count_labels(image)
+
+        self.assertEqual(5, result["count"])
+        stacked = [box for box in result["boxes"] if box["x"] > 650]
+        self.assertEqual(2, len(stacked))
+        self.assertLess(stacked[0]["y"] + stacked[0]["height"], stacked[1]["y"])
+
     def test_filters_isolated_edge_pattern_but_keeps_target_labels(self):
         image = np.full((600, 800, 3), (62, 88, 118), dtype=np.uint8)
         for x in (145, 305, 465):

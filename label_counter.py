@@ -103,9 +103,27 @@ def recognize_shipping_labels(image_bytes):
     image = source if scale == 1.0 else cv2.resize(
         source, (round(source_width * scale), round(source_height * scale)), interpolation=cv2.INTER_AREA,
     )
-    height, width = image.shape[:2]
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     lightness, _, yellow = cv2.split(cv2.cvtColor(image, cv2.COLOR_BGR2LAB))
+    boxes = _detect_label_boxes(gray, lightness, yellow)
+    if np.ptp(yellow) > 5:
+        boxes = _recover_warm_labels(boxes, gray, lightness, yellow)
+    boxes = _split_joined_labels(boxes, gray, lightness)
+    boxes.sort(key=lambda box: (box[1], box[0]))
+    result = []
+    for number, (x, y, w, h) in enumerate(boxes, 1):
+        left, top = round(x / scale), round(y / scale)
+        right = min(source_width, round((x + w) / scale))
+        bottom = min(source_height, round((y + h) / scale))
+        result.append({
+            "number": number, "x": left, "y": top,
+            "width": right - left, "height": bottom - top,
+        })
+    return {"count": len(result), "boxes": result, "image": {"width": source_width, "height": source_height}}
+
+
+def _detect_label_boxes(gray, lightness, yellow):
+    height, width = gray.shape
     has_color = np.ptp(yellow) > 5
     candidates = []
     faint_candidates = []
@@ -145,17 +163,114 @@ def recognize_shipping_labels(image_bytes):
     _recover_label_boxes(boxes, gray, lightness, yellow, has_color)
     boxes = _filter_background_boxes(boxes, gray, lightness)
     _recover_faint_outlines(boxes, faint_candidates, lightness)
-    boxes.sort(key=lambda box: (box[1], box[0]))
+    return boxes
+
+
+def _recover_warm_labels(base, gray, lightness, yellow):
+    """Try alternate paper color thresholds and retain plausible additional labels."""
+    candidates = [base]
+    for offset in (6, 10, 14, 22):
+        corrected = cv2.subtract(yellow, offset)
+        boxes = _detect_label_boxes(gray, lightness, corrected)
+        candidates.append([
+            box for box in boxes
+            if _bright_paper_sides(box, lightness) >= 3
+            or _paper_yellow_level(box, yellow) >= 131 + offset * .30
+        ])
+
+    best = max(candidates, key=len)
+    minimum_replacement = 2 if len(base) < 2 else max(4, len(base) * 1.25 + 1)
+    anchor = best if len(best) >= minimum_replacement else base
+    if not anchor:
+        return anchor
+    typical_area = median(w * h for _, _, w, h in anchor)
+    typical_paper_color = None
+    if anchor is not base and len(anchor) >= 3:
+        typical_paper_color = median(_paper_yellow_level(box, yellow) for box in anchor)
+        anchor = [
+            box for box in anchor
+            if box[2] * box[3] < 2.3 * typical_area
+            and _bright_paper_sides(box, lightness) >= 2
+            and _paper_yellow_level(box, yellow) >= typical_paper_color - 5
+        ]
+    merged = list(anchor)
+    for profile in candidates:
+        for box in profile:
+            x, y, w, h = box
+            if not .56 * typical_area <= w * h <= 1.65 * typical_area:
+                continue
+            if any(_same_label(box, existing) for existing in merged):
+                continue
+            sides = _bright_paper_sides(box, lightness)
+            if sides < (4 if anchor is base else 3):
+                continue
+            if typical_paper_color is not None and _paper_yellow_level(box, yellow) < typical_paper_color - 5:
+                continue
+            radius = 3.45 if sides == 4 else 2.3
+            if not any(
+                (x + w / 2 - ax - aw / 2) ** 2 + (y + h / 2 - ay - ah / 2) ** 2
+                <= radius ** 2 * typical_area for ax, ay, aw, ah in anchor
+            ):
+                continue
+            support = sum(any(_same_label(box, other) for other in view) for view in candidates)
+            if support >= 2:
+                merged.append(box)
+    return merged
+
+
+def _paper_yellow_level(bounds, yellow):
+    x, y, w, h = bounds
+    return float(np.median(yellow[y:y + h, x:x + w]))
+
+
+def _split_joined_labels(boxes, gray, lightness):
+    """Split a tall candidate at a dark seam when both sides retain barcode texture."""
+    if len(boxes) < 3:
+        return boxes
+    areas = sorted(w * h for _, _, w, h in boxes)
+    typical_area = median(areas[:max(2, (len(areas) + 1) // 2)])
     result = []
-    for number, (x, y, w, h) in enumerate(boxes, 1):
-        left, top = round(x / scale), round(y / scale)
-        right = min(source_width, round((x + w) / scale))
-        bottom = min(source_height, round((y + h) / scale))
-        result.append({
-            "number": number, "x": left, "y": top,
-            "width": right - left, "height": bottom - top,
-        })
-    return {"count": len(result), "boxes": result, "image": {"width": source_width, "height": source_height}}
+    for x, y, w, h in boxes:
+        bounds = (x, y, w, h)
+        if h < .85 * w or w * h < 1.33 * typical_area:
+            result.append(bounds)
+            continue
+        center_strip = lightness[y:y + h, x + round(.16 * w):x + round(.84 * w)]
+        row_levels = np.median(center_strip, axis=1)
+        first, last = max(1, round(.30 * h)), min(h - 1, round(.70 * h))
+        if first >= last:
+            result.append(bounds)
+            continue
+        seam = first + int(np.argmin(row_levels[first:last]))
+        gap_level = row_levels[seam]
+        paper_level = min(np.median(row_levels[:seam]), np.median(row_levels[seam:]))
+        middle = center_strip.shape[1] // 2
+        if middle == 0 or paper_level - max(
+            np.median(center_strip[seam, :middle]), np.median(center_strip[seam, middle:])
+        ) < 50:
+            result.append(bounds)
+            continue
+        before, after = seam, seam + 1
+        while before > 0 and row_levels[before - 1] < gap_level + 20:
+            before -= 1
+        while after < h and row_levels[after] < gap_level + 20:
+            after += 1
+        parts = ((x, y, w, before), (x, y + after, w, h - after))
+        if _is_valid_label_split(parts, gray, typical_area) and before >= .28 * h and after <= .72 * h:
+            result.extend(parts)
+        else:
+            result.append(bounds)
+    return result
+
+
+def _is_valid_label_split(parts, gray, typical_area):
+    for x, y, w, h in parts:
+        if not .56 * typical_area <= w * h <= 1.6 * typical_area:
+            return False
+        patch = gray[y:y + h, x:x + w]
+        if max(_barcode_texture(patch), _barcode_texture(patch.T)) < .43:
+            return False
+    return True
 
 
 def _unrotate_box(bounds, inverse, width, height):
