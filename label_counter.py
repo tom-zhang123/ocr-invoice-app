@@ -1,4 +1,6 @@
 """Count high-brightness rectangular shipping labels in one camera frame."""
+from statistics import median
+
 import cv2
 import numpy as np
 
@@ -104,27 +106,45 @@ def recognize_shipping_labels(image_bytes):
     height, width = image.shape[:2]
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     lightness, _, yellow = cv2.split(cv2.cvtColor(image, cv2.COLOR_BGR2LAB))
+    has_color = np.ptp(yellow) > 5
     candidates = []
+    faint_candidates = []
     # Paper remains close to neutral as lighting and film reflections change its brightness.
     # Larger openings remove the narrow strands of glare between neighboring labels.
-    for yellow_limit, lightness_limit, opening in ((132, 89, 15), (136, 109, 15), (132, 143, 3), (136, 70, 15)):
-        candidates.extend(_label_candidates(gray, lightness, yellow, yellow_limit, lightness_limit, opening))
-    for angle in (-25, 25):
+    for yellow_limit, lightness_limit, opening, closing in (
+        (132, 89, 15, 13), (136, 109, 15, 13), (132, 143, 3, 13), (136, 70, 15, 13),
+        (144, 109, 3, 9), (132, 89, 23, 9),
+    ):
+        candidates.extend(_label_candidates(gray, lightness, yellow, yellow_limit, lightness_limit, opening, closing))
+    # After a slight deskew, a directional opening can break narrow bridges between labels.
+    for angle in (-25, 25, -9, 9):
+        wide_rotation = abs(angle) == 25
+        passes = ((136, 70, 24, 12),) if wide_rotation else ((140, 52, 23, 9), (132, 89, (24, 3), 7))
         forward = cv2.getRotationMatrix2D((width / 2, height / 2), angle, 1)
         inverse = cv2.invertAffineTransform(forward)
         rotated = [cv2.warpAffine(channel, forward, (width, height)) for channel in (gray, lightness, yellow)]
-        for score, (x, y, w, h) in _label_candidates(*rotated, 136, 70, 24, closing=12):
-            corners = np.array([[x, y, 1], [x + w, y, 1], [x, y + h, 1], [x + w, y + h, 1]]) @ inverse.T
-            left, top = np.maximum(0, np.floor(corners.min(axis=0))).astype(int)
-            right, bottom = np.minimum((width, height), np.ceil(corners.max(axis=0))).astype(int)
-            if left < right and top < bottom:
-                candidates.append((score * 0.85, (int(left), int(top), int(right - left), int(bottom - top))))
+        for settings in passes:
+            for score, (x, y, w, h) in _label_candidates(*rotated, *settings):
+                mapped = _unrotate_box((x, y, w, h), inverse, width, height)
+                if mapped is not None:
+                    angle_penalty = 1 - abs(angle) * .006
+                    candidates.append((score * angle_penalty, mapped))
+        faint_settings = (129, 151, 20, 7) if wide_rotation else (143, 110, 3, 7)
+        for score, bounds in _label_candidates(*rotated, *faint_settings, faint_outline=True):
+            mapped = _unrotate_box(bounds, inverse, width, height)
+            if mapped is not None:
+                faint_candidates.append((score, mapped))
 
     boxes = []
     for _, bounds in sorted(candidates, reverse=True):
         if any(_same_label(bounds, other) for other in boxes):
             continue
+        if not _has_paper_boundary(bounds, lightness, yellow, has_color):
+            continue
         boxes.append(bounds)
+    _recover_label_boxes(boxes, gray, lightness, yellow, has_color)
+    boxes = _filter_background_boxes(boxes, gray, lightness)
+    _recover_faint_outlines(boxes, faint_candidates, lightness)
     boxes.sort(key=lambda box: (box[1], box[0]))
     result = []
     for number, (x, y, w, h) in enumerate(boxes, 1):
@@ -138,22 +158,171 @@ def recognize_shipping_labels(image_bytes):
     return {"count": len(result), "boxes": result, "image": {"width": source_width, "height": source_height}}
 
 
-def _label_candidates(gray, lightness, yellow, yellow_limit, lightness_limit, opening, closing=13):
+def _unrotate_box(bounds, inverse, width, height):
+    x, y, w, h = bounds
+    corners = np.array([[x, y, 1], [x + w, y, 1], [x, y + h, 1], [x + w, y + h, 1]]) @ inverse.T
+    left, top = np.maximum(0, np.floor(corners.min(axis=0))).astype(int)
+    right, bottom = np.minimum((width, height), np.ceil(corners.max(axis=0))).astype(int)
+    if left < right and top < bottom:
+        return int(left), int(top), int(right - left), int(bottom - top)
+    return None
+
+
+def _recover_faint_outlines(boxes, candidates, lightness):
+    """Keep weaker paper masks only when their edges and surrounding labels agree."""
+    if len(boxes) < 4 or not candidates:
+        return
+
+    height, width = lightness.shape
+    typical_area = median(w * h for _, _, w, h in boxes)
+    radius_squared = 1.55 ** 2 * typical_area
+    centers = [(x + w / 2, y + h / 2) for x, y, w, h in boxes]
+    for _, bounds in sorted(candidates, reverse=True):
+        x, y, w, h = bounds
+        if not (0 < x < x + w < width and 0 < y < y + h < height):
+            continue
+        if not 0.48 * typical_area <= w * h <= 1.55 * typical_area:
+            continue
+        if any(_same_label(bounds, old) for old in boxes):
+            continue
+        if not any((x + w / 2 - cx) ** 2 + (y + h / 2 - cy) ** 2 <= radius_squared for cx, cy in centers):
+            continue
+        if _bright_paper_sides(bounds, lightness) >= 3:
+            boxes.append(bounds)
+
+
+def _has_paper_boundary(bounds, lightness, yellow, has_color):
+    """Reject contours that are no whiter than their immediate surroundings."""
+    x, y, w, h = bounds
+    height, width = lightness.shape
+    margin = max(3, round(min(w, h) * .15))
+    left, top = max(0, x - margin), max(0, y - margin)
+    right, bottom = min(width, x + w + margin), min(height, y + h + margin)
+    if sum((x == 0, y == 0, x + w >= width, y + h >= height)) >= 2:
+        return False
+
+    ring = np.ones((bottom - top, right - left), dtype=bool)
+    ring[y - top:y + h - top, x - left:x + w - left] = False
+    if not ring.any():
+        return False
+    brightness_contrast = float(np.mean(lightness[y:y + h, x:x + w])) - float(
+        np.mean(lightness[top:bottom, left:right][ring])
+    )
+    if not has_color:
+        return brightness_contrast >= 6
+
+    background_yellow = float(np.median(yellow[top:bottom, left:right][ring]))
+    paper_yellow = float(np.median(yellow[y:y + h, x:x + w]))
+    color_contrast = background_yellow - paper_yellow
+    return color_contrast >= 3 and (brightness_contrast >= 6 or color_contrast >= 8)
+
+
+def _recover_label_boxes(boxes, gray, lightness, yellow, has_color):
+    """Recheck paper regions with distinct barcode stripes and plausible label dimensions."""
+    if len(boxes) < 4:
+        return
+
+    typical_area = median(w * h for _, _, w, h in boxes)
+    candidates = []
+    for settings in ((142, 68, 27, 8), (139, 100, 9, 10), (142, 132, 13, 9)):
+        for score, bounds in _label_candidates(gray, lightness, yellow, *settings, recovery=True):
+            x, y, w, h = bounds
+            area_ratio = w * h / typical_area
+            if not 0.44 <= area_ratio <= 1.65 or not 0.45 <= w / h <= 2.5:
+                continue
+            if any(_same_label(bounds, old) for old in boxes):
+                continue
+            if area_ratio >= 0.68 and _has_paper_boundary(bounds, lightness, yellow, has_color):
+                candidates.append((score, bounds))
+                continue
+
+            # Glare and tinted film can hide the color transition on one side.
+            # Use the remaining edges only where nearby labels corroborate the shape.
+            neighbors = sum(
+                abs((x + w / 2) - (ox + ow / 2)) < 1.6 * (w + ow)
+                and abs((y + h / 2) - (oy + oh / 2)) < 1.6 * (h + oh)
+                for ox, oy, ow, oh in boxes
+            )
+            if neighbors >= 2 and _bright_paper_sides(bounds, lightness) >= 3:
+                candidates.append((score, bounds))
+
+    for _, bounds in sorted(candidates, reverse=True):
+        if not any(_same_label(bounds, old) for old in boxes):
+            boxes.append(bounds)
+
+
+def _bright_paper_sides(bounds, lightness):
+    x, y, w, h = bounds
+    height, width = lightness.shape
+    margin = max(3, round(min(w, h) * .15))
+    paper_level = float(np.median(lightness[y:y + h, x:x + w]))
+    sides = (
+        lightness[max(0, y - margin):y, x:x + w],
+        lightness[y + h:min(height, y + h + margin), x:x + w],
+        lightness[y:y + h, max(0, x - margin):x],
+        lightness[y:y + h, x + w:min(width, x + w + margin)],
+    )
+    return sum(side.size > 0 and paper_level - float(np.median(side)) >= 22 for side in sides)
+
+
+def _filter_background_boxes(boxes, gray, lightness):
+    if not boxes:
+        return []
+
+    height, width = gray.shape
+    typical_area = median(w * h for _, _, w, h in boxes)
+    neighborhood_radius = 2.5 * np.sqrt(typical_area)
+    centers = np.array([(x + w / 2, y + h / 2) for x, y, w, h in boxes])
+    kept = []
+    for index, bounds in enumerate(boxes):
+        x, y, w, h = bounds
+        bright_sides = _bright_paper_sides(bounds, lightness)
+        if bright_sides == 0:
+            continue
+        nearby = np.linalg.norm(centers - centers[index], axis=1) <= neighborhood_radius
+        has_neighbor = np.count_nonzero(nearby) > 1
+        touches_edge = x == 0 or y == 0 or x + w >= width or y + h >= height
+        if touches_edge:
+            # The image boundary can masquerade as a paper edge after cropping.
+            if not has_neighbor or bright_sides < 3 or w * h < .65 * typical_area:
+                continue
+        if touches_edge or (not has_neighbor and len(boxes) > 1):
+            patch = gray[y:y + h, x:x + w]
+            if bright_sides < 3 or max(_barcode_texture(patch), _barcode_texture(patch.T)) < .60:
+                continue
+        kept.append(bounds)
+    return kept
+
+
+def _label_candidates(gray, lightness, yellow, yellow_limit, lightness_limit, opening, closing=13, *,
+                      recovery=False, faint_outline=False):
     height, width = gray.shape
     unit = min(height, width) / 1280
-    opening_size = max(3, round(opening * unit))
+    minimum_occupancy = 0.64 if recovery else 0.55
+    minimum_paper = 0.76 if recovery else 0.65
+    minimum_texture = 0.43 if recovery else 0.36
+    paper_yellow_limit = yellow_limit if recovery else 137
+    paper_lightness_limit = lightness_limit if recovery else 80
+    if faint_outline:
+        minimum_paper = .58
+        minimum_texture = .38
+        paper_yellow_limit = yellow_limit
+        paper_lightness_limit = lightness_limit
+    opening_shape = opening if isinstance(opening, tuple) else (opening, opening)
+    opening_size = tuple(max(3, round(length * unit)) for length in opening_shape)
     closing_size = max(3, round(closing * unit))
     white = ((yellow < yellow_limit) & (lightness >= lightness_limit)).astype(np.uint8) * 255
-    white = cv2.morphologyEx(white, cv2.MORPH_OPEN, np.ones((opening_size, opening_size), np.uint8))
+    white = cv2.morphologyEx(white, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, opening_size))
     white = cv2.morphologyEx(white, cv2.MORPH_CLOSE, np.ones((closing_size, closing_size), np.uint8))
     contours, _ = cv2.findContours(white, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     for contour in contours:
         area = cv2.contourArea(contour)
-        if not 0.002 <= area / (width * height) <= 0.045:
-            continue
         x, y, w, h = cv2.boundingRect(contour)
+        measured_area = w * h if faint_outline else area
+        if not 0.002 <= measured_area / (width * height) <= 0.045:
+            continue
         occupancy = area / (w * h)
-        if not 0.4 <= w / h <= 3.5 or occupancy < 0.55:
+        if not 0.4 <= w / h <= 3.5 or occupancy < minimum_occupancy:
             continue
         if w < 75 * unit and h < 105 * unit:
             continue
@@ -161,13 +330,15 @@ def _label_candidates(gray, lightness, yellow, yellow_limit, lightness_limit, op
             continue
         region_yellow = yellow[y:y + h, x:x + w]
         region_lightness = lightness[y:y + h, x:x + w]
-        paper = np.mean((region_yellow < 137) & (region_lightness >= 80))
-        if paper < 0.65:
+        paper = np.mean((region_yellow < paper_yellow_limit) & (region_lightness >= paper_lightness_limit))
+        if paper < minimum_paper:
             continue
         patch = gray[y:y + h, x:x + w]
         texture = max(_barcode_texture(patch), _barcode_texture(patch.T))
-        if texture >= 0.36:
-            yield (occupancy + paper + texture, (x, y, w, h))
+        if texture >= minimum_texture:
+            # Prefer a complete label outline to a small fragment with sharper print.
+            extent_score = .30 * np.sqrt(w * h) / (190 * unit)
+            yield (occupancy + paper + texture + extent_score, (x, y, w, h))
 
 
 def _barcode_texture(patch):
