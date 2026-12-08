@@ -109,6 +109,7 @@ def recognize_shipping_labels(image_bytes):
     if np.ptp(yellow) > 5:
         boxes = _recover_warm_labels(boxes, gray, lightness, yellow)
     boxes = _split_joined_labels(boxes, gray, lightness)
+    _recover_local_contrast_labels(boxes, gray, lightness, yellow)
     boxes.sort(key=lambda box: (box[1], box[0]))
     result = []
     for number, (x, y, w, h) in enumerate(boxes, 1):
@@ -175,7 +176,7 @@ def _recover_warm_labels(base, gray, lightness, yellow):
         candidates.append([
             box for box in boxes
             if _bright_paper_sides(box, lightness) >= 3
-            or _paper_yellow_level(box, yellow) >= 131 + offset * .30
+            or _median_in_box(box, yellow) >= 131 + offset * .30
         ])
 
     best = max(candidates, key=len)
@@ -186,12 +187,12 @@ def _recover_warm_labels(base, gray, lightness, yellow):
     typical_area = median(w * h for _, _, w, h in anchor)
     typical_paper_color = None
     if anchor is not base and len(anchor) >= 3:
-        typical_paper_color = median(_paper_yellow_level(box, yellow) for box in anchor)
+        typical_paper_color = median(_median_in_box(box, yellow) for box in anchor)
         anchor = [
             box for box in anchor
             if box[2] * box[3] < 2.3 * typical_area
             and _bright_paper_sides(box, lightness) >= 2
-            and _paper_yellow_level(box, yellow) >= typical_paper_color - 5
+            and _median_in_box(box, yellow) >= typical_paper_color - 5
         ]
     merged = list(anchor)
     for profile in candidates:
@@ -204,7 +205,7 @@ def _recover_warm_labels(base, gray, lightness, yellow):
             sides = _bright_paper_sides(box, lightness)
             if sides < (4 if anchor is base else 3):
                 continue
-            if typical_paper_color is not None and _paper_yellow_level(box, yellow) < typical_paper_color - 5:
+            if typical_paper_color is not None and _median_in_box(box, yellow) < typical_paper_color - 5:
                 continue
             radius = 3.45 if sides == 4 else 2.3
             if not any(
@@ -218,9 +219,79 @@ def _recover_warm_labels(base, gray, lightness, yellow):
     return merged
 
 
-def _paper_yellow_level(bounds, yellow):
+def _median_in_box(bounds, channel):
     x, y, w, h = bounds
-    return float(np.median(yellow[y:y + h, x:x + w]))
+    return float(np.median(channel[y:y + h, x:x + w]))
+
+
+def _recover_local_contrast_labels(boxes, gray, lightness, yellow):
+    """Check for overlooked paper with the size and color of nearby labels."""
+    if len(boxes) < 2:
+        return
+
+    anchors = tuple(boxes)
+    typical_area = median(w * h for _, _, w, h in anchors)
+    typical_lightness = median(_median_in_box(box, lightness) for box in anchors)
+    typical_yellow = median(_median_in_box(box, yellow) for box in anchors)
+    radius = 3.65 * np.sqrt(typical_area)
+    margin = round(radius)
+    height, width = gray.shape
+    left = max(0, min(x for x, _, _, _ in anchors) - margin)
+    top = max(0, min(y for _, y, _, _ in anchors) - margin)
+    right = min(width, max(x + w for x, _, w, _ in anchors) + margin)
+    bottom = min(height, max(y + h for _, y, _, h in anchors) + margin)
+    local_light = lightness[top:bottom, left:right]
+    local_yellow = yellow[top:bottom, left:right]
+    local_height, local_width = local_light.shape
+    centers = [(x + w / 2, y + h / 2) for x, y, w, h in anchors]
+    candidates = {}
+    rejected = set()
+    closing_kernels = [cv2.getStructuringElement(cv2.MORPH_RECT, (size, size)) for size in (5, 11)]
+    for level in range(round(typical_lightness) - 40, round(typical_lightness) + 11, 10):
+        bright = local_light >= level
+        for color_limit in (round(typical_yellow) + 3, round(typical_yellow) + 8, None):
+            paper = bright if color_limit is None else bright & (local_yellow < color_limit)
+            mask = paper.astype(np.uint8) * 255
+            for kernel in closing_kernels:
+                closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+                contours, _ = cv2.findContours(closed, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+                for contour in contours:
+                    x, y, w, h = cv2.boundingRect(contour)
+                    area = w * h
+                    if not .60 * typical_area <= area <= 1.95 * typical_area or not .48 <= w / h <= 2.3:
+                        continue
+                    if cv2.contourArea(contour) < .62 * area:
+                        continue
+                    if min(x, y, local_width - x - w, local_height - y - h) < 2:
+                        continue
+                    bounds = (x + left, y + top, w, h)
+                    if bounds in rejected:
+                        continue
+                    if bounds not in candidates:
+                        cx, cy = x + left + w / 2, y + top + h / 2
+                        if (
+                            not any((cx - px) ** 2 + (cy - py) ** 2 <= radius ** 2 for px, py in centers)
+                            or any(_same_label(bounds, box) for box in anchors)
+                            or _bright_paper_sides(bounds, lightness) < 3
+                            or abs(_median_in_box(bounds, yellow) - typical_yellow) > 10
+                            or _median_in_box(bounds, lightness) < typical_lightness - 44
+                        ):
+                            rejected.add(bounds)
+                            continue
+                        patch = gray[y + top:y + top + h, x + left:x + left + w]
+                        if max(_barcode_texture(patch), _barcode_texture(patch.T)) < .40:
+                            rejected.add(bounds)
+                            continue
+                        candidates[bounds] = set()
+                    candidates[bounds].add((level, color_limit))
+
+    ranked = sorted(candidates, key=lambda box: (len(candidates[box]), box[2] * box[3]), reverse=True)
+    for bounds in ranked:
+        if any(_same_label(bounds, box) for box in boxes):
+            continue
+        support = set().union(*(evidence for box, evidence in candidates.items() if _same_label(bounds, box)))
+        if len(support) >= 3:
+            boxes.append(bounds)
 
 
 def _split_joined_labels(boxes, gray, lightness):
