@@ -3,7 +3,7 @@ import unittest
 import cv2
 import numpy as np
 
-from label_counter import recognize_shipping_labels
+from label_counter import _filter_grid_outliers, _recover_grid_labels, recognize_shipping_labels
 
 
 def draw_label(image, x, y):
@@ -73,6 +73,38 @@ class ShippingLabelTest(unittest.TestCase):
         second = result["boxes"][1]
         self.assertLessEqual(second["x"], 200)
         self.assertGreater(second["x"] + second["width"], 200)
+
+    def test_grid_recovers_a_printed_label_and_skips_unprinted_paper(self):
+        image = np.full((720, 620, 3), (62, 88, 118), dtype=np.uint8)
+        missing = (235, 390)
+        unprinted = (390, 390)
+        anchors = []
+        for x in (80, 235, 390):
+            for y in (60, 225, 390, 555):
+                if (x, y) == unprinted:
+                    image[y:y + 145, x:x + 115] = (235, 235, 235)
+                    continue
+                draw_label(image, x, y)
+                if (x, y) != missing:
+                    anchors.append((x, y, 115, 145))
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        lightness, _, yellow = cv2.split(cv2.cvtColor(image, cv2.COLOR_BGR2LAB))
+        count = len(anchors)
+
+        _recover_grid_labels(anchors, gray, lightness, yellow)
+
+        self.assertEqual(count + 1, len(anchors))
+        for actual, expected in zip(anchors[-1], (*missing, 115, 145)):
+            self.assertAlmostEqual(expected, actual, delta=3)
+
+    def test_grid_rejects_a_small_distant_outlier(self):
+        grid = [(x, y, 115, 145) for y in (520, 685, 850, 1015) for x in (80, 235, 390)]
+        glare = (675, 50, 55, 65)
+        full_size_label = (680, 400, 115, 145)
+
+        result = _filter_grid_outliers([glare, *grid, full_size_label])
+
+        self.assertEqual([*grid, full_size_label], result)
 
 
 if __name__ == "__main__":

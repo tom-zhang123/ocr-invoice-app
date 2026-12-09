@@ -1,4 +1,5 @@
 """Count high-brightness rectangular shipping labels in one camera frame."""
+from itertools import product
 from statistics import median
 
 import cv2
@@ -110,6 +111,8 @@ def recognize_shipping_labels(image_bytes):
         boxes = _recover_warm_labels(boxes, gray, lightness, yellow)
     boxes = _split_joined_labels(boxes, gray, lightness)
     _recover_local_contrast_labels(boxes, gray, lightness, yellow)
+    _recover_grid_labels(boxes, gray, lightness, yellow)
+    boxes = _filter_grid_outliers(boxes)
     boxes.sort(key=lambda box: (box[1], box[0]))
     result = []
     for number, (x, y, w, h) in enumerate(boxes, 1):
@@ -292,6 +295,160 @@ def _recover_local_contrast_labels(boxes, gray, lightness, yellow):
         support = set().union(*(evidence for box, evidence in candidates.items() if _same_label(bounds, box)))
         if len(support) >= 3:
             boxes.append(bounds)
+
+
+def _recover_grid_labels(boxes, gray, lightness, yellow):
+    """Use regular spacing to locate gaps, then require visible label edges and print."""
+    if len(boxes) < 4:
+        return
+    for _ in range(2):
+        anchors = tuple(boxes)
+        candidates = []
+        for center, size, origin in _grid_slots(anchors):
+            candidates.extend(_fit_grid_label(center, size, origin, anchors, gray, lightness, yellow))
+        for _, candidate in sorted(candidates, reverse=True):
+            if not any(_same_label(candidate, box, overlap=.26) for box in boxes):
+                boxes.append(candidate)
+        if len(boxes) == len(anchors):
+            break
+
+
+def _grid_slots(boxes):
+    centers = np.array([(x + w / 2, y + h / 2) for x, y, w, h in boxes])
+    sizes = np.array([(w, h) for _, _, w, h in boxes])
+    for index, (w, h) in enumerate(sizes):
+        dx, dy = (centers - centers[index]).T
+        similar = (
+            (np.abs(dx) <= .31 * w)
+            & (sizes[:, 0] >= .64 * w) & (sizes[:, 0] <= 1.48 * w)
+            & (sizes[:, 1] >= .63 * h) & (sizes[:, 1] <= 1.5 * h)
+        )
+        for direction in (-1, 1):
+            vertical_distance = dy * direction
+            neighbors = np.flatnonzero(similar & (vertical_distance >= .82 * h) & (vertical_distance <= 1.55 * h))
+            if not neighbors.size:
+                continue
+            spacing = vertical_distance[neighbors] + .75 * np.abs(dx[neighbors])
+            nearest = neighbors[np.argmin(spacing)]
+            position = 2 * centers[index] - centers[nearest]
+            distance = np.abs(centers - position)
+            if not np.any((distance[:, 0] <= .5 * w) & (distance[:, 1] <= .48 * h)):
+                yield position, (sizes[index] + sizes[nearest]) / 2, boxes[index]
+
+
+def _is_row_neighbor(first, second):
+    x, y, w, h = first
+    other_x, other_y, other_w, other_h = second
+    dx = abs(x + w / 2 - other_x - other_w / 2)
+    dy = abs(y + h / 2 - other_y - other_h / 2)
+    return (
+        .78 * min(w, other_w) <= dx <= 2.2 * max(w, other_w)
+        and dy <= .38 * max(h, other_h)
+        and .60 <= w * h / (other_w * other_h) <= 1.66
+    )
+
+
+def _fit_grid_label(center, size, origin, boxes, gray, lightness, yellow):
+    cx, cy = center
+    w, h = size
+    height, width = gray.shape
+    left, right = max(0, round(cx - .92 * w)), min(width, round(cx + .92 * w))
+    top, bottom = max(0, round(cy - .92 * h)), min(height, round(cy + .92 * h))
+    if right - left < .65 * w or bottom - top < .65 * h:
+        return
+    inner_left, inner_right = max(0, round(cx - .28 * w)), min(width, round(cx + .28 * w))
+    inner_top, inner_bottom = max(0, round(cy - .28 * h)), min(height, round(cy + .28 * h))
+    if inner_right <= inner_left or inner_bottom <= inner_top:
+        return
+    columns = np.median(lightness[inner_top:inner_bottom, left:right], axis=0)
+    rows = np.median(lightness[top:bottom, inner_left:inner_right], axis=1)
+    color = _median_in_box(origin, yellow)
+    brightness = _median_in_box(origin, lightness)
+    horizontal = _paper_edge_pairs(columns, cx - left, w)
+    vertical = _paper_edge_pairs(rows, cy - top, h)
+    for (x, x2, horizontal_strength), (y, y2, vertical_strength) in product(horizontal, vertical):
+        x, x2, y, y2 = x + left, x2 + left, y + top, y2 + top
+        bounds = (x, y, x2 - x, y2 - y)
+        if any(_same_label(bounds, box, overlap=.26) for box in boxes):
+            continue
+        if not any(_is_row_neighbor(bounds, box) for box in boxes):
+            continue
+        level = _median_in_box(bounds, lightness)
+        if level < brightness - 68 or abs(_median_in_box(bounds, yellow) - color) > 10:
+            continue
+        # An overlapping document can mimic print but will often interrupt a paper edge.
+        if _bright_paper_sides(bounds, lightness) < 4 or np.mean(lightness[y:y2, x:x2] >= level - 30) < .66:
+            continue
+        patch = gray[y:y2, x:x2]
+        texture = max(_barcode_texture(patch), _barcode_texture(patch.T))
+        if texture < .30:
+            continue
+        displacement = abs((x + x2) / 2 - cx) / w + abs((y + y2) / 2 - cy) / h
+        strength = horizontal_strength + vertical_strength
+        yield texture - .3 * displacement + .002 * strength, bounds
+
+
+def _paper_edge_pairs(profile, center, span):
+    """Find a brighter paper span with a dark-to-light and a light-to-dark edge."""
+    reach = max(3, round(span * .09))
+    middle = round(center)
+    accumulated = np.concatenate(([0], np.cumsum(profile)))
+    distances = np.arange(round(.20 * span), round(.81 * span) + 1)
+    endpoints = []
+    for direction in (-1, 1):
+        points = middle + direction * distances
+        points = points[(points >= reach) & (points + reach < len(profile))]
+        gradients = -direction * (
+            accumulated[points + reach] - 2 * accumulated[points] + accumulated[points - reach]
+        ) / reach
+        weights = gradients - 10 * np.abs(np.abs(points - middle) / span - .5)
+        selected = []
+        for index in np.argsort(weights)[::-1]:
+            point, gradient = int(points[index]), float(gradients[index])
+            if gradient >= 11 and all(abs(point - other) >= reach for other, _ in selected):
+                selected.append((point, gradient))
+            if len(selected) == 3:
+                break
+        endpoints.append(selected)
+    for (start, rise), (end, fall) in product(*endpoints):
+        if .58 * span <= end - start <= 1.27 * span:
+            yield start, end, rise + fall
+
+
+def _filter_grid_outliers(boxes):
+    if len(boxes) < 11:
+        return boxes
+    centers = np.array([(x + w / 2, y + h / 2) for x, y, w, h in boxes])
+    sizes = np.array([(w, h) for _, _, w, h in boxes])
+    distance = np.abs(centers[:, None] - centers[None, :]) / np.maximum(sizes[:, None], sizes[None, :])
+    dx, dy = distance[:, :, 0], distance[:, :, 1]
+    neighbors = ((dx <= .40) & (dy <= 1.60)) | ((dx <= 1.75) & (dy <= .42))
+    unseen = set(range(len(boxes)))
+    largest = []
+    while unseen:
+        pending = [unseen.pop()]
+        connected = []
+        while pending:
+            index = pending.pop()
+            connected.append(index)
+            linked = unseen.intersection(np.flatnonzero(neighbors[index]))
+            unseen.difference_update(linked)
+            pending.extend(linked)
+        if len(connected) > len(largest):
+            largest = connected
+    if len(largest) < max(10, .85 * len(boxes)):
+        return boxes
+
+    typical_area = np.median(np.prod(sizes[largest], axis=1))
+    margin = 1.15 * np.median(sizes[largest], axis=0)
+    lower = np.min(centers[largest], axis=0) - margin
+    upper = np.max(centers[largest], axis=0) + margin
+    main_grid = set(largest)
+    return [
+        box for index, box in enumerate(boxes)
+        if index in main_grid or box[2] * box[3] > .78 * typical_area
+        or np.all((centers[index] >= lower) & (centers[index] <= upper))
+    ]
 
 
 def _split_joined_labels(boxes, gray, lightness):
@@ -536,9 +693,9 @@ def _barcode_texture(patch):
     return float(np.max(local))
 
 
-def _same_label(first, second):
+def _same_label(first, second, *, overlap=.55):
     x, y, w, h = first
     other_x, other_y, other_w, other_h = second
     overlap_width = max(0, min(x + w, other_x + other_w) - max(x, other_x))
     overlap_height = max(0, min(y + h, other_y + other_h) - max(y, other_y))
-    return overlap_width * overlap_height >= 0.55 * min(w * h, other_w * other_h)
+    return overlap_width * overlap_height >= overlap * min(w * h, other_w * other_h)
